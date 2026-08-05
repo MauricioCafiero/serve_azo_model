@@ -1,5 +1,5 @@
 neurons: 250
-input_dims: 54
+input_dims: 57
 num_hidden_layers: 1
 classifier_flag: False
 num_classes: 1
