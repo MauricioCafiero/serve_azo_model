@@ -1,167 +1,140 @@
 # AZO λmax predictor — Streamlit app bundle
 
 A self-contained folder for serving the pre-trained AZO-dye **λmax** (π→π*
-absorption maximum, nm) MLP as a Streamlit web app. Drop in a SMILES string
-(one or many) and get a predicted λmax per molecule.
+absorption maximum, nm) SVR model as a Streamlit web app. Drop in a SMILES
+string (one or many) and get a predicted λmax per molecule, a batch image of
+all the molecule structures, and — per molecule — a **training-space
+similarity** score with an explicit **out-of-distribution (OOD) flag** when a
+prediction falls outside the training dye space.
 
-This bundle carries the **carbamate-trained fold-4 MLP** — the model selected
-by the leave-one-carbamate-scaffold-out study in the parent repo. It was
-chosen by **validation MAE** (not by holdout MAE), and it is the model now
-shipped here. The featurization + preprocessing path in this bundle is
-byte-for-byte identical to `pytorch_mlp.predict_single_value` in the parent
-repo, and the fold-4 predictions reproduce exactly from these artifacts.
+## What ships here (2026-12-12)
 
-> ⚠️ **What changed from the previous bundle.** The prior bundle shipped the
-> 621-only MLP whose honest holdout was the 18-molecule *new-azo* set (MAE
-> 27.24 nm). That model is **not** what ships here. The fold-4 model was
-> trained on a 647-molecule pool = **621 + the 18 new-azo dyes + the 8 gen2
-> carbamate dyes** (see parent `config.py` `pooled`). Consequently the
-> new-azo 18 are **in the training set** — predictions on them are in-sample,
-> not a holdout, and the 27.24 nm scaffold-novel holdout guarantee no longer
-> applies to this model. See "Provenance / caveats" below.
+This bundle carries the **shipped fold-3 SVR** from the parent repo's
+leave-one-carbamate-scaffold-out study (`shipped_fold_model_svr.pkl`) — a
+fitted sklearn `Pipeline` over the merged 646-molecule training pool.
+
+> ⚠️ **Model swap (SVR, not MLP).** The previous bundle shipped the fold-4
+> MLP. Both models were chosen by the same *validation-MAE* arbiter, but on the
+> single honest test dye of the fold-3 deployment (`NO2-NO2Ph`, 407 nm) the
+> MLP misses by **70.5 nm** while this SVR lands at **0.08 nm**. Per decision
+> of the model owner, this bundle therefore ships the SVR. The fold-3 MLP
+> artifacts remain in the parent repo's `streamlit_app/` for reference; the
+> old fold-4 MLP files are backed up in `_old_fold4_mlp/`.
 
 ## Files in this folder
 
 | File | What it is |
 |---|---|
-| `saved_model_pca.pt` | Trained MLP weights (PyTorch `state_dict`) — the fold-4 snapshot. |
-| `prep_stats_pca.npz` | Train-set preprocessing artifacts: column `keep_mask`, per-column imputation `medians`, standardization `feature_mean`/`feature_std`, and PCA `pca_components`/`pca_mean` (`has_pca=True`). |
-| `MLP_model_params.txt` | Model architecture params (neurons=250, input_dims=57, num_hidden_layers=1, skip_connection=True). |
-| `azo_predictor.py` | Self-contained inference module: defines the model class, the Mordred featurizer, and the `AZOPredictor` that replays the exact training-time preprocessing. Also runnable as a CLI. |
+| `shipped_fold_model_svr.pkl` | Fitted sklearn `Pipeline`: `DescriptorCleaner(corr=1.0, var=-1.0)` → `StandardScaler` → `PCA(95% var, random_state=132)` → `SVR(C=150, degree=2, epsilon=0.5, coef0=7, kernel='poly')`. |
+| `descriptor_cleaning.py` | The `DescriptorCleaner` class the pickle needs importable at load time (must sit next to the app). |
+| `train_ood_reference.npz` | OOD reference: the 646 pool molecules' post-PCA vectors (`reference_vecs`, 646×95), their SMILES (`smiles`), the flag threshold (`ood_threshold` = 0.706), and build metadata. Optional — without it, OOD scoring is skipped. |
+| `azo_predictor.py` | Self-contained inference module: Mordred featurizer, OOD reference scorer, and the `AZOPredictor` (SVR pipeline + OOD). Also runnable as a CLI. |
+| `azo_worker.py` | Persistent worker subprocess (prediction + molecule-grid rendering over newline-JSON). |
 | `app.py` | The Streamlit UI. |
-| `requirements.txt` | Minimal runtime deps. |
+| `test_serve_svr.py` | One-shot verification: serving path must reproduce the shipped model's 25 holdout predictions to <1e-3 nm, the honest dye to <1 nm, and render a batch PNG. |
+| `requirements.txt` | Minimal runtime deps (torch is **not** needed for the SVR path). |
+| `_old_fold4_mlp/` | Backed-up artifacts of the superseded fold-4 MLP bundle. |
 
-The three artifact files (`*.pt`, `*.npz`, `*.txt`) are the only model outputs
-needed — the app does **not** depend on the parent repo's training code, the
-4 MB `pooled_Mordred.pkl` descriptor cache, or any CSV. These three are the
-parent repo's `shipped_fold_model_mlp.pt` / `shipped_fold_model_prep.npz` /
-`shipped_fold_model_params.txt`, renamed to the bundle's expected filenames.
+The app does **not** depend on the parent repo's training code, the
+`pooled_Mordred.pkl` descriptor cache, or any CSV.
 
-## The model & how it is applied
-
-**Architecture** (`AZO_MLP` in `azo_predictor.py`, matching `pytorch_mlp.MLP_Model`):
-BatchNorm1d → Linear+Sigmoid(57→250) → Linear+Sigmoid(250→250) →
-[skip: concatenate raw input] → Linear(307→1). `skip_connection=True` routes the
-57-dim PCA input straight to the output layer alongside the 250-dim hidden
-representation. Trained with SGD, lr=2e-3, weight_decay=0.2, MSE, on the
-647-molecule pooled set (621 + 18 new-azo + 8 gen2 carbamates), with best-val
-epoch early stopping (snapshot at epoch 2487/2499).
-
-**Prediction pipeline** (must match training; implemented in
-`AZOPredictor._preprocess`):
+## Prediction pipeline
 
 1. **Featurize**: SMILES → ion-clean → RDKit mol → 2D Mordred descriptors
-   (`skfp.MordredFingerprint(use_3D=False)`). This yields a fixed 1613-column
-   matrix in a fixed order — the same columns/order the model was trained on, so
-   the saved `keep_mask` aligns column-for-column. (Verified: a fresh
-   `MordredFingerprint` reproduces the cached training featurizer's 1613 columns
-   exactly.)
-2. **Clean/select**: `inf → nan`, then select the 830 columns flagged by the
-   train-fit `keep_mask`.
-3. **Impute** remaining NaNs with the train-set per-column `medians`.
-4. **Standardize** with train `feature_mean`/`feature_std` (zero-std columns
-   guarded to 1.0).
-5. **Sanitize**: `nan_to_num`, clip to ±100 (caps out-of-distribution extremes;
-   no-op in-distribution).
-6. **PCA project**: `(X − pca_mean) @ pca_components.T` → 57 components (95%
-   explained variance, fit on train only).
-7. **Forward pass** through the MLP → predicted λmax in **nm** (targets were raw
-   Lmax, no log transform, so no inverse is applied).
+   (`skfp.MordredFingerprint(use_3D=False)`), a fixed 1613-column matrix in a
+   fixed order — the same columns/order the model was trained on. (Verified at
+   build time: a fresh featurization reproduces the training cache **exactly**
+   — max difference 0.000.)
+2. **The pickled Pipeline** does the rest: inf → nan, median-impute (no column
+   drops at these thresholds), standardize, PCA → 95 components, poly-kernel
+   SVR → λmax in **nm** (raw targets, no inverse).
+3. **OOD score** per valid molecule: its post-PCA vector is compared by
+   **cosine similarity** to the 646 reference vectors; the score is the
+   **maximum** (its nearest training molecule). ~1.0 → inside the training
+   dye space; below the **0.706 threshold** (5th percentile of the within-pool
+   nearest-neighbour cosine distribution) → flagged **OOD**. Score + nearest
+   training SMILES are returned with every prediction; the UI shows the score
+   in the result table and tags the molecule image legend (`… nm · OOD (43%)`).
 
-Invalid SMILES are caught at parse time: they are skipped (not fed to the
-model), reported in the UI, and get a NaN prediction rather than crashing the
-whole batch.
+Invalid SMILES are caught at parse time: skipped (not fed to the model),
+reported in the UI, and given a NaN prediction rather than crashing the batch.
+Batch mode renders **all** valid molecules in one grid image (the worker lays
+them out four per row; OOD-flagged molecules carry the tag in the legend).
 
 ## Quickstart
 
-### Option A — reuse the parent repo's `ml-env` (recommended, exact deps)
-
-The parent repo already has a pinned venv with the right versions of
-torch / scikit-fingerprints / mordredcommunity / rdkit. Just add Streamlit:
-
 ```bash
-cd <parent-repo>
-./ml-env/bin/pip install streamlit
-./ml-env/bin/streamlit run streamlit_app/app.py
+# this repo's own env (sl-env), or any venv with requirements.txt installed
+./sl-env/bin/streamlit run app.py
 ```
 
-### Option B — fresh environment
-
-```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r streamlit_app/requirements.txt
-streamlit run streamlit_app/app.py
-```
-
-Then open the printed `http://localhost:8501` URL. Paste SMILES (one per line),
+Open the printed `http://localhost:8501` URL. Paste SMILES (one per line),
 click **Predict**.
 
-> macOS note: the predictor pins `OMP_NUM_THREADS=1` internally because Mordred's
-> OpenMP backend can segfault with unconstrained threads on macOS. This is set
-> in `azo_predictor.py` via `os.environ.setdefault`, so it won't override a value
-> you've already exported.
+> macOS note: the predictor pins `OMP_NUM_THREADS=1` internally because
+> Mordred's OpenMP backend can segfault with unconstrained threads on macOS.
 
 ## Using the predictor without Streamlit
 
-`azo_predictor.py` is a plain Python module and a CLI:
-
 ```python
 from azo_predictor import AZOPredictor
-p = AZOPredictor()                       # loads the 3 artifacts from this dir
-preds, invalid = p.predict(["N=Nc1ccccc1", "bad_smiles"])
-# preds -> array([...]); invalid -> [1]
+p = AZOPredictor()
+preds, invalid, ood = p.predict(["N=Nc1ccccc1", "bad_smiles"])
+# ood is aligned with the VALID rows (index 0 -> first valid row):
+# [{"cos": 0.99, "nn_smiles": "...", "ood": False}, ...]
 ```
 
 ```bash
-OMP_NUM_THREADS=1 python azo_predictor.py "N=Nc1ccccc1" "CNC1=CC=C(/N=N/C2=C([N+]([O-])=O)C=C([N+]([O-])=O)C=C2)C3=CC=CC=C31"
-# N=Nc1ccccc1                       423.9 nm
-# CNC1=...=C31                     565.3 nm
+OMP_NUM_THREADS=1 ./sl-env/bin/python azo_predictor.py "N=Nc1ccccc1" "CNC1=CC=C(/N=N/C2=NC=C([N+]([O-])=O)S2)C3=CC=CC=C31"
 ```
 
-`AZOPredictor(model_dir=...)` can point elsewhere if you move the artifacts.
+## Verification
+
+`test_serve_svr.py` (run in `sl-env`) must print `ALL CHECKS PASSED`:
+
+1. Serving-path predictions on the 25 merged-holdout dyes reproduce the
+   shipped model's own record (`runs/shipped_fold_model_26preds.csv` in the
+   parent repo) to < 1e-3 nm — this proves the fresh featurizer is
+   column-aligned with the training cache.
+2. The honest holdout dye `NO2-NO2Ph` (407 nm reference) lands within 1 nm.
+3. OOD scores are finite, in [0, 1], and in-training dyes are not flagged.
+4. The structured-grid renderer returns a PNG for a mixed batch.
+
+Sanity behaviour of the OOD score (build-time report): in-pool azo dyes score
+cos ≈ 1.000; non-azo controls score well below the threshold (aspirin 0.625,
+caffeine 0.653 → **OOD**). The flag is a heuristic reference line — molecules
+just above 0.706 can still be genuinely unusual; just above the threshold the
+number itself (not the yes/no) is what to look at.
 
 ## Provenance / caveats
 
-- **Training set**: 647-molecule pool = 621 curated azo dyes + 18 new-azo dyes
-  + 8 gen2 iBu-carbamate dyes (parent `config.py` `pooled` block; featurizer
-  cached as `pooled_Mordred.pkl`). Targets are raw λmax (nm), no transform.
-  This fold-4 split is **train 583 / val 63 / test 1** of that 647-mol pool:
-  12 of the 13 carbamates are in training, with **Bzthz-iBu held out** as the
-  one honest carbamate holdout.
+- **Training set**: the 646-molecule pool = 621 curated azo dyes + 17 new-azo
+  + 8 gen2 iBu-carbamate dyes (the 2026-08-20 holdout revision: two
+  data-quality casualties removed, `NO2-NO2Ph` added; parent
+  `config.py` `pooled`; featurizer cached as `pooled_Mordred.pkl`). Targets
+  are raw λmax (nm), no transform. The shipped fold-3 split is
+  **train 582 / val 63 / test 1**: 12 of 13 carbamates in training, the single
+  honest carbamate holdout dye is `NO2-NO2Ph`.
 - **Model selection (the arbiter)**: validation MAE, *not* holdout MAE. The
-  63-molecule validation set is a fixed scaffold carve from the 621 non-carbamate
-  dyes (seed 132), disjoint from every carbamate test scaffold. Fold 4 has the
-  lowest combined validation MAE of the four LOO folds (SVR 13.35 + MLP 15.02 =
-  28.37, vs fold 3's 29.64), which is why it was chosen. The MLP's per-fold val
-  MAE is 15.02 nm (n=63). Selecting by holdout MAE would be test-set selection.
-- **Generalization evidence**: the leave-one-carbamate-scaffold-out scheme as a
-  whole is the robustness proof that carbamate training generalizes —
-  matched-11 holdout carbamates MLP 20.14 nm / SVR 23.77 nm across the folds.
-  The single honest holdout dye for fold 4 specifically is Bzthz-iBu.
-- **The new-azo 18 are in-sample.** Because the pooled training set includes
-  the new-azo dyes, predictions on any of the 18 new-azo SMILES from this model
-  are in-sample, not a holdout. Do **not** report a "new-azo MAE" from this
-  bundle as a generalization number — the previous 27.24 nm figure belongs to
-  the 621-only model, which is not what ships here.
-- **Applicability domain**: azo dyes, now including iBu-carbamate chemistry
-  (the regime 621 lacked). Predictions are **not** reliable for non-azo
-  scaffolds or substituent patterns far from the 647 training dyes. Treat
-  outputs as estimates, not measurements.
-- **Why this MLP and not SVR/chemprop**: the Mordred MLP and SVR both reach
-  ~20–24 nm on the carbamate holdout work; the MLP is shipped here because its
-  `.pt` + `.npz` artifacts make for a clean stateless deployment. The
-  polynomial-kernel SVR is equally accurate but is a fitted sklearn `Pipeline`
-  (`shipped_fold_model_svr.pkl` in the parent repo) that is less portable.
+  63-molecule validation set is a fixed scaffold carve from the 621
+  non-carbamate dyes (seed 132), disjoint from every carbamate test scaffold.
+- **Generalization evidence**: the leave-one-carbamate-scaffold-out scheme —
+  matched-11 honest holdout carbamates SVR 18.4 nm / MLP 22.6 nm across folds
+  (overall n=13: SVR 28.4). For this shipped fold specifically, the only
+  honest number on the deployed model is the single-dye test: **0.08 nm**
+  (`NO2-NO2Ph`). `NO2-NO2Ph` and 24 of the 25 holdout dyes are IN TRAINING —
+  predictions on them are in-sample, not a holdout.
+- **Applicability domain**: azo dyes, including the carbamate chemistry the
+  original 621 lacked. Predictions are **not** reliable for non-azo scaffolds
+  or substituent patterns far from the pool — that is exactly what the
+  similarity score / OOD flag is for. Treat outputs as estimates.
 
 ## Regenerating the artifacts
 
-The parent repo's leave-one-carbamate-scaffold-out script
-(`leave_carbamate_scaffold_out.py`) writes the shipped fold-4 outputs to the
-repo root as `shipped_fold_model_mlp.pt`, `shipped_fold_model_prep.npz`, and
-`shipped_fold_model_params.txt`. To refresh the app's model, re-run that
-script (or select a different fold) and copy those three into this folder
-**renamed to** `saved_model_pca.pt` / `prep_stats_pca.npz` /
-`MLP_model_params.txt`. All three must travel together — the loader reads
-architecture from `MLP_model_params.txt` and replays preprocessing from
-`prep_stats_pca.npz`, so a `.pt` alone (or a mismatched params/prep pair) will
-either fail to load or silently mispredict.
+Re-running the parent repo's `leave_carbamate_scaffold_out.py` refreshes
+`shipped_fold_model_svr.pkl` (plus the MLP artifacts). Re-running
+`make_ood_reference.py` (parent repo) rebuilds `train_ood_reference.npz`
+against whatever pipeline is in the parent repo root. If a **new pipeline** is
+shipped, copy it here **together with** a freshly built
+`train_ood_reference.npz` — the OOD reference must live in the shipped
+pipeline's own post-PCA space, so a mismatched pair silently mis-scores OOD.

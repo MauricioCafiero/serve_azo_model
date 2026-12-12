@@ -1,9 +1,11 @@
 """Streamlit app: AZO dye lambda_max (nm) predictor.
 
 Takes one or more user SMILES, featurizes them with 2D Mordred descriptors, and
-predicts the pi->pi* absorption maximum (lambda_max, nm) with the pre-trained
-wide-and-deep MLP (~27 nm MAE on an 18-molecule out-of-distribution azo-dye
-holdout). Run with:
+predicts the pi->pi* absorption maximum (lambda_max, nm) with the shipped
+fold-3 SVR pipeline (poly kernel on PCA(95%) features, ~18-28 nm on the
+leave-one-scaffold-out estimate). Each prediction also reports its
+training-space similarity (max cosine to the 646 pooled training molecules in
+the pipeline's own feature space) and an OOD flag below ~0.71. Run with:
 
     streamlit run app.py
 """
@@ -110,24 +112,29 @@ def _call_worker(payload, timeout):
 def predict_safe(model_dir, smiles_list, timeout=240.0, per_item_timeout=60.0):
     """Predict lambda_max via the persistent worker. On a batch-level crash,
     fall back to one request per SMILES so a single bad input is reported
-    invalid instead of costing the whole batch."""
+    invalid instead of costing the whole batch. Returns (preds, invalid, ood)
+    with ood = one entry per VALID row (index 0 -> first valid row), or None
+    when the worker provides no OOD reference."""
     if isinstance(smiles_list, str):
         smiles_list = [smiles_list]
     try:
         r = _call_worker({"mode": "predict", "model_dir": model_dir,
                           "smiles": smiles_list}, timeout)
-        return np.array(r["pred"], dtype=np.float64), list(r["invalid"])
+        return (np.array(r["pred"], dtype=np.float64), list(r["invalid"]),
+                r.get("ood"))
     except RuntimeError:
         preds = np.full(len(smiles_list), np.nan, dtype=np.float64)
         invalid = []
+        ood = []
         for i, smi in enumerate(smiles_list):
             try:
                 r = _call_worker({"mode": "predict", "model_dir": model_dir,
                                   "smiles": [smi]}, per_item_timeout)
                 preds[i] = r["pred"][0]
+                ood.extend(r.get("ood") or [None])
             except RuntimeError:
                 invalid.append(i)
-        return preds, invalid
+        return preds, invalid, (ood or None)
 
 
 def render_smiles_png(items, timeout=120.0):
@@ -144,22 +151,25 @@ def render_smiles_png(items, timeout=120.0):
 
 st.title("AZO dye λmax predictor")
 st.caption(
-    "Wide-and-deep MLP on 2D Mordred descriptors, trained on 621 curated azo "
-    "dyes. Reports the predicted π→π* absorption maximum (nm). Held-out "
-    "performance on 18 new azo dyes: **MAE ≈ 27 nm, R² ≈ 0.69**."
+    "Support-vector regression on 2D Mordred descriptors (poly kernel, PCA 95%), "
+    "trained on the merged 646-molecule azo-dye pool (621 curated azo dyes + 25 "
+    "carbamate analogs). Reports the predicted π→π* absorption maximum (nm). "
+    "Honest generalization, leave-one-carbamate-scaffold-out: MAE ≈ 18 nm on "
+    "matched analogs (≈ 28 nm across all folds)."
 )
 
 # Build marker -- bump with every deploy so the live page shows which code is
 # running.
-_BUILD = "build-11 (persistent worker, per-mol PNG render, 2026-07-10)"
+_BUILD = "build-12 (fold-3 SVR pipeline + OOD cosine flag, 2026-12-12)"
 st.caption(f"`{_BUILD}`")
 
 st.markdown(
     "**Caveat:** the model was trained on a fixed azo-dye chemical space. "
     "Predictions are unreliable far outside it (e.g. non-azo scaffolds, very "
     "different substituent patterns). Treat outputs as estimates, not "
-    "measurements."
-)
+    "measurements. The **training-space similarity** column (cosine similarity "
+    "to the nearest training molecule) flags such molecules: below ~0.71, the "
+    "prediction is an **OOD extrapolation** and should not be trusted." )
 
 # ---- input -------------------------------------------------------------- #
 example = "CN(N=C1C)C(C)=C1/N=N/C2=C(OC)C=CC=C2OC"
@@ -181,11 +191,11 @@ if st.button("Predict", type="primary", width="stretch"):
         st.warning("Enter at least one SMILES.")
     else:
         try:
-            with st.spinner("Featurizing with Mordred and running the MLP…"):
+            with st.spinner("Featurizing with Mordred and running the SVR…"):
                 # predict_safe runs in spawned child(ren) so a malformed SMILES
                 # that segfaults the C++ engine (SIGSEGV) can't take this server
                 # down -- a single bad input is reported as invalid instead.
-                pred, invalid = predict_safe(_MODEL_DIR, batch)
+                pred, invalid, oods = predict_safe(_MODEL_DIR, batch)
         except Exception as e:  # never let a bad batch kill the whole app
             st.error(f"Could not process this batch: {e}")
             st.info("Check your SMILES for malformed entries and try again.")
@@ -201,12 +211,21 @@ if st.button("Predict", type="primary", width="stretch"):
                      f"skipped:\n\n{bad}")
 
         st.subheader("Predictions")
+        # oods[i] is the entry for the i-th VALID input (worker contract);
+        # walk a parallel cursor over valid rows.
+        ood_cursor = iter(oods or [])
         rows = []
         for i, (smi, val) in enumerate(zip(batch, pred)):
             if i in invalid_set:
                 row = {"SMILES": smi, "Predicted λmax (nm)": "— (invalid)"}
             else:
-                row = {"SMILES": smi, "Predicted λmax (nm)": f"{val:.1f}"}
+                o = next(ood_cursor, None)
+                sim = "n/a" if o is None else (
+                    "none" if o.get("cos") is None else
+                    (f"{o['cos']*100:.0f}% — **OOD**"
+                     if o.get("ood") else f"{o['cos']*100:.0f}%"))
+                row = {"SMILES": smi, "Predicted λmax (nm)": f"{val:.1f}",
+                       "Training-space similarity": sim}
                 if i < len(truths):
                     try:
                         tv = float(truths[i])
@@ -234,7 +253,17 @@ if st.button("Predict", type="primary", width="stretch"):
         # and composited onto an explicit white grid, so there is no shared-
         # drawer black-panel bug and the background can't be black. The parent
         # never imports RDKit -- it just decodes the PNG and displays it.
-        smi_leg = [(batch[i], f"{pred[i]:.0f} nm") for i in valid_idx]
+        # Every VALID molecule appears in the grid (the worker lays out all of
+        # them, 4 per row); OOD-flagged ones carry the tag in their legend.
+        ood_cursor = iter(oods or [])
+        smi_leg = []
+        for i in valid_idx:
+            o = next(ood_cursor, None)
+            leg = f"{pred[i]:.0f} nm"
+            if o is not None and o.get("cos") is not None:
+                leg += (f" · OOD ({o['cos']*100:.0f}%)"
+                        if o.get("ood") else f" · {o['cos']*100:.0f}%")
+            smi_leg.append((batch[i], leg))
         png_b64 = render_smiles_png(smi_leg)
         st.subheader("Structures")
         if png_b64:

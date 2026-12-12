@@ -16,7 +16,9 @@ Requests (one JSON object per line):
   {"mode": "render",  "items": [["smiles", "legend"], ...]}
 
 Responses (one JSON object per line):
-  {"pred": [...], "invalid": [...]}     # predict (NaN for unparseable)
+  {"pred": [...], "invalid": [...], "ood": [...]}   # predict (NaN for
+      # unparseable; ood = one entry per VALID row: {"cos": .., "nn_smiles":
+      # .., "ood": bool}, or [null]* when no reference is shipped)
   {"png": "<base64>"}                    # render  ("" on any failure)
 """
 import json
@@ -52,10 +54,12 @@ def _get_predictor(model_dir):
 
 def _predict(req):
     p = _get_predictor(req.get("model_dir"))
-    pred, invalid = p.predict(req["smiles"])
+    pred, invalid, ood = p.predict(req["smiles"])
     # tolist() emits NaN tokens for unparseable rows; Python's json.loads
     # accepts NaN by default, so the parent reads them back as float NaN.
-    return {"pred": pred.tolist(), "invalid": [int(i) for i in invalid]}
+    # ood: one entry per valid row, or null where no reference is available.
+    return {"pred": pred.tolist(), "invalid": [int(i) for i in invalid],
+            "ood": ood}
 
 
 def _render(req):

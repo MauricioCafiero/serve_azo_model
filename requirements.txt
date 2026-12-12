@@ -3,7 +3,6 @@
 # parent repo's requirements.txt. For exact reproducibility recreate the parent
 # ml-env and `pip install streamlit` into it (see README.md).
 streamlit>=1.30
-torch>=2.0
 scikit-fingerprints>=1.6.0     # provides skfp.fingerprints.MordredFingerprint
 mordredcommunity>=2.0.0        # Mordred descriptor backend used by skfp
 rdkit>=2023.3
